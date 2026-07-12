@@ -856,7 +856,7 @@ extern "C" {
             frame.data = data_buf;
             frame.buflen = SWITCH_RECOMMENDED_BUFFER_SIZE;
 
-            while (switch_core_media_bug_read(bug, &frame, SWITCH_FALSE) == SWITCH_STATUS_SUCCESS) {
+            while (switch_core_media_bug_read(bug, &frame, SWITCH_TRUE) == SWITCH_STATUS_SUCCESS) {
                 if (!frame.datalen) {
                     continue;
                 }
@@ -890,7 +890,7 @@ extern "C" {
             frame.data = data;
             frame.buflen = SWITCH_RECOMMENDED_BUFFER_SIZE;
 
-            while (switch_core_media_bug_read(bug, &frame, SWITCH_FALSE) == SWITCH_STATUS_SUCCESS) {
+            while (switch_core_media_bug_read(bug, &frame, SWITCH_TRUE) == SWITCH_STATUS_SUCCESS) {
                 if(!frame.datalen) {
                     continue;
                 }
