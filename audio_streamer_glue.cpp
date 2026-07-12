@@ -1070,14 +1070,11 @@ extern "C" {
         if (!tech_pvt->playback_enabled || tech_pvt->playback_paused) return SWITCH_TRUE;
         if (tech_pvt->cleanup_started) return SWITCH_TRUE;
 
-        // Fast path: nothing queued for playback — skip mutex entirely
-        if (!tech_pvt->playback_in_response) return SWITCH_TRUE;
-
         if (switch_mutex_trylock(tech_pvt->mutex) != SWITCH_STATUS_SUCCESS) {
             return SWITCH_TRUE;
         }
 
-        if (!tech_pvt->playback_buffer) {
+        if (!tech_pvt->playback_in_response || !tech_pvt->playback_buffer) {
             switch_mutex_unlock(tech_pvt->mutex);
             return SWITCH_TRUE;
         }
@@ -1086,48 +1083,44 @@ extern "C" {
         size_t frame_bytes = tech_pvt->native_sampling * 2 * PLAYBACK_FRAME_MS / 1000;
 
         if (switch_buffer_inuse(tech_pvt->playback_buffer) >= frame_bytes) {
-            uint8_t frame_buf[4096];
-            switch_size_t read = (switch_size_t)frame_bytes;
-            if (read > sizeof(frame_buf)) read = sizeof(frame_buf);
-            
-            switch_buffer_read(tech_pvt->playback_buffer, frame_buf, read);
-
-            // get direct pointer to the core's write-replace frame
+            // Do not consume queued audio until FreeSWITCH provides a frame to replace.
             switch_frame_t *rframe = switch_core_media_bug_get_write_replace_frame(bug);
-            int replaced = 0;
-            if (rframe && rframe->datalen >= read) {
-                memcpy(rframe->data, frame_buf, read);
-                rframe->datalen = (uint32_t)read;
-                replaced = 1;
-            } else if (!tech_pvt->playback_in_response) {
-                // Log only once per response cycle — not on every silent write frame
+            if (!rframe || rframe->datalen < frame_bytes) {
                 static int warn_count = 0;
                 if (warn_count++ < 3) {
                     switch_core_session_t *s = switch_core_media_bug_get_session(bug);
                     switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(s), SWITCH_LOG_WARNING,
-                        "stream_frame_write: rframe=%s datalen=%u need=%zu (no audio to inject yet?)\n",
-                        rframe ? "ok" : "NULL",
-                        rframe ? rframe->datalen : 0, read);
+                        "stream_frame_write: rframe=%s datalen=%u need=%zu\n",
+                        rframe ? "ok" : "NULL", rframe ? rframe->datalen : 0, frame_bytes);
                 }
+                switch_mutex_unlock(tech_pvt->mutex);
+                return SWITCH_TRUE;
             }
 
-            if (replaced) {
-                tech_pvt->playback_seq++;
-                tech_pvt->playback_chunks_remaining--;
-                switch_core_session_t *session = switch_core_media_bug_get_session(bug);
-                fire_playback_event(session, tech_pvt, "chunk_played",
-                    tech_pvt->playback_seq, (int)read,
-                    tech_pvt->playback_chunks_remaining, -1);
+            uint8_t frame_buf[4096];
+            switch_size_t read = (switch_size_t)frame_bytes;
+            if (read > sizeof(frame_buf)) read = sizeof(frame_buf);
 
-                if (tech_pvt->playback_chunks_remaining <= 0) {
-                    tech_pvt->playback_in_response = 0;
-                    fire_playback_event(session, tech_pvt, "queue_completed",
-                        -1, -1, -1, tech_pvt->playback_seq);
-                    tech_pvt->playback_seq = 0;
-                }
+            switch_buffer_read(tech_pvt->playback_buffer, frame_buf, read);
+
+            memcpy(rframe->data, frame_buf, read);
+            rframe->datalen = (uint32_t)read;
+
+            tech_pvt->playback_seq++;
+            switch_size_t remaining = switch_buffer_inuse(tech_pvt->playback_buffer);
+            tech_pvt->playback_chunks_remaining = (int)(remaining / frame_bytes);
+            switch_core_session_t *session = switch_core_media_bug_get_session(bug);
+            fire_playback_event(session, tech_pvt, "chunk_played",
+                tech_pvt->playback_seq, (int)read,
+                tech_pvt->playback_chunks_remaining, -1);
+
+            // Resampling may leave a partial frame. Only complete once the buffer is empty.
+            if (remaining == 0) {
+                tech_pvt->playback_in_response = 0;
+                fire_playback_event(session, tech_pvt, "queue_completed",
+                    -1, -1, -1, tech_pvt->playback_seq);
+                tech_pvt->playback_seq = 0;
             }
-        } else {
-            tech_pvt->playback_in_response = 0;
         }
 
         switch_mutex_unlock(tech_pvt->mutex);
