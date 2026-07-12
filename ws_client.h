@@ -77,6 +77,8 @@ private:
     void drainSendQueue();
     bool sendFrame(int opcode, const uint8_t* data, size_t len);
     void fail(const std::string& msg, int code = 6);
+    void wake();
+    void drainWake();
     static std::string generateKey();
 
     // ---- configuration ----
@@ -107,6 +109,7 @@ private:
     std::atomic<bool>  running_;
     std::thread        thread_;
     std::atomic<bool>  threadStarted_;
+    int                 wakePipe_[2];
 
     // ---- send queue (producer: media thread, consumer: WS thread) ----
     struct SendItem {
@@ -117,6 +120,7 @@ private:
     std::condition_variable         sendCv_;
     std::deque<SendItem>            sendQueue_;
     static constexpr size_t         MAX_SEND_QUEUE = 1024;
+    static constexpr size_t         MAX_FRAME_BYTES = 1024 * 1024;
 
     // ---- receive buffer ----
     std::vector<uint8_t> rxbuf_;

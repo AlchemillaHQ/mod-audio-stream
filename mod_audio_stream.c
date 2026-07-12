@@ -23,19 +23,16 @@ static switch_bool_t capture_callback(switch_media_bug_t *bug, void *user_data, 
 {
     switch_core_session_t *session = switch_core_media_bug_get_session(bug);
     private_t *tech_pvt = (private_t *)user_data;
-    int channel_closing;
 
     switch (type) {
         case SWITCH_ABC_TYPE_INIT:
             break;
 
         case SWITCH_ABC_TYPE_CLOSE:
-            {
-                switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_INFO, "Got SWITCH_ABC_TYPE_CLOSE.\n");
-                // Check if this is a normal channel closure or a requested closure
-                channel_closing = tech_pvt->close_requested ? 0 : 1;
-                stream_session_cleanup(session, NULL, channel_closing);
-            }
+            switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_INFO, "Got SWITCH_ABC_TYPE_CLOSE.\n");
+            // FreeSWITCH invokes CLOSE synchronously from media_bug_remove().
+            // Finalization must never remove or close the same bug again.
+            stream_session_cleanup(session, NULL, 1);
             break;
 
         case SWITCH_ABC_TYPE_READ:
@@ -43,9 +40,8 @@ static switch_bool_t capture_callback(switch_media_bug_t *bug, void *user_data, 
                 return SWITCH_FALSE;
             }
             return stream_frame(bug);
-            break;
 
-        case SWITCH_ABC_TYPE_WRITE:
+        case SWITCH_ABC_TYPE_WRITE_REPLACE:
             return stream_frame_write(bug);
             break;
 
@@ -86,11 +82,10 @@ static switch_status_t start_capture(switch_core_session_t *session,
         return SWITCH_STATUS_FALSE;
     }
 
-    // if STREAM_PLAYBACK is enabled, add write-replace to inject audio
-    // SMBF_WRITE_STREAM is required alongside SMBF_WRITE_REPLACE — it
-    // primes the write-side pipeline so raw_write_frame is populated.
+    // Playback replaces the current outbound frame. WRITE callbacks run before
+    // FreeSWITCH exposes the replace frame, so WRITE_STREAM must not be used.
     if (switch_channel_var_true(channel, "STREAM_PLAYBACK")) {
-        flags |= SMBF_WRITE_REPLACE | SMBF_WRITE_STREAM;
+        flags |= SMBF_WRITE_REPLACE;
     }
 
     switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "calling stream_session_init.\n");
@@ -113,7 +108,8 @@ static switch_status_t start_capture(switch_core_session_t *session,
 
 static switch_status_t do_stop(switch_core_session_t *session, char* text)
 {
-    switch_status_t status = SWITCH_STATUS_SUCCESS;
+    switch_channel_t *channel = switch_core_session_get_channel(session);
+    switch_media_bug_t *bug = switch_channel_get_private(channel, MY_BUG_NAME);
 
     if (text) {
         switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_INFO, "mod_audio_stream: stop w/ final text %s\n", text);
@@ -121,9 +117,10 @@ static switch_status_t do_stop(switch_core_session_t *session, char* text)
     else {
         switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_INFO, "mod_audio_stream: stop\n");
     }
-    status = stream_session_cleanup(session, text, 0);
+    if (!bug) return SWITCH_STATUS_FALSE;
 
-    return status;
+    if (text) stream_session_send_text(session, text);
+    return switch_core_media_bug_remove(session, &bug);
 }
 
 static switch_status_t do_pauseresume(switch_core_session_t *session, int pause)
@@ -173,8 +170,8 @@ SWITCH_STANDARD_API(stream_function)
     assert(cmd);
     switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "mod_audio_stream cmd: %s\n", cmd ? cmd : "");
 
-    if (zstr(cmd) || argc < 2 || (0 == strcmp(argv[1], "start") && argc < 4)) {
-        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "Error with command %s %s %s.\n", cmd, argv[0], argv[1]);
+    if (zstr(cmd) || argc < 2 || (!strcasecmp(argv[1], "start") && (argc < 4 || argc > 6))) {
+        switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Invalid uuid_audio_stream command.\n");
         stream->write_function(stream, "-USAGE: %s\n", STREAM_API_SYNTAX);
         goto done;
     } else {
@@ -237,13 +234,21 @@ SWITCH_STANDARD_API(stream_function)
                     } else if (0 == strcmp(argv[4], "8k")) {
                         sampling = 8000;
                     } else {
-                        sampling = atoi(argv[4]);
+                        char *end = NULL;
+                        long rate = strtol(argv[4], &end, 10);
+                        if (!end || *end || rate < 8000 || rate > 48000 || rate % 8000) {
+                            switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
+                                              "invalid sample rate: %s\n", argv[4]);
+                            switch_core_session_rwunlock(lsession);
+                            goto done;
+                        }
+                        sampling = (int)rate;
                     }
                 }
                 if (!validate_ws_uri(argv[2], &wsUri[0])) {
                     switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
                                       "invalid websocket uri: %s\n", argv[2]);
-                } else if (sampling % 8000 != 0) {
+                } else if (sampling < 8000 || sampling > 48000 || sampling % 8000 != 0) {
                     switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
                                       "invalid sample rate: %s\n", argv[4]);
                 } else {

@@ -44,11 +44,18 @@ target_compile_definitions(mod_audio_stream PRIVATE USE_TLS)
 
 target_link_libraries(mod_audio_stream PRIVATE 
     PkgConfig::FreeSWITCH 
+    ${SPEEXDSP_LIBRARIES}
     pthread
     OpenSSL::SSL
     OpenSSL::Crypto
     PkgConfig::OPUS
 )
+
+option(BUILD_TESTING "Build unit tests" ON)
+if(BUILD_TESTING)
+    enable_testing()
+    add_subdirectory(test)
+endif()
 
 if(CMAKE_BUILD_TYPE MATCHES "Release")
     set_target_properties(${PROJECT_NAME} 

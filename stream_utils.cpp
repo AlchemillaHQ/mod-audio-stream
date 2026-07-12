@@ -1,6 +1,7 @@
 #include "stream_utils.h"
 #include <cstring>
 #include <cctype>
+#include <cstdlib>
 
 extern "C" {
 
@@ -9,6 +10,7 @@ int validate_ws_uri(const char* url, char* wsUri) {
     const char* hostEnd = nullptr;
     const char* portStart = nullptr;
 
+    if (!url || !wsUri || strlen(url) >= MAX_WS_URI || strchr(url, '\r') || strchr(url, '\n')) return 0;
     if (strncmp(url, "ws://", 5) == 0) {
         hostStart = url + 5;
     } else if (strncmp(url, "wss://", 6) == 0) {
@@ -37,6 +39,9 @@ int validate_ws_uri(const char* url, char* wsUri) {
             }
             ++portStart;
         }
+        char *end = nullptr;
+        long port = strtol(hostEnd + 1, &end, 10);
+        if (end != portStart || port < 1 || port > 65535) return 0;
     }
 
     std::strncpy(wsUri, url, MAX_WS_URI - 1);

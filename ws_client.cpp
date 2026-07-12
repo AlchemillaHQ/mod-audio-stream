@@ -103,10 +103,17 @@ static bool setNonBlocking(int fd) {
 WebSocketClient::WebSocketClient()
     : port_(0), useTls_(false), pingInterval_(0),
       sockfd_(-1), ssl_(nullptr), sslCtx_(nullptr),
-      state_(DISCONNECTED), running_(false), threadStarted_(false) {}
+      state_(DISCONNECTED), running_(false), threadStarted_(false), wakePipe_{-1, -1} {
+    if (pipe(wakePipe_) == 0) {
+        setNonBlocking(wakePipe_[0]);
+        setNonBlocking(wakePipe_[1]);
+    }
+}
 
 WebSocketClient::~WebSocketClient() {
     disconnect();
+    if (wakePipe_[0] >= 0) close(wakePipe_[0]);
+    if (wakePipe_[1] >= 0) close(wakePipe_[1]);
 }
 
 void WebSocketClient::setUrl(const std::string& url) {
@@ -174,16 +181,16 @@ void WebSocketClient::disconnect() {
     if (s != DISCONNECTED && s != CLOSED) {
         state_ = CLOSING;
         running_ = false;
-
         {
             std::lock_guard<std::mutex> lk(sendMutex_);
             sendCv_.notify_all();
         }
+        wake();
     }
 
     if (threadStarted_ && thread_.joinable()) {
         if (std::this_thread::get_id() == thread_.get_id()) {
-            thread_.detach();
+            return;
         } else {
             thread_.join();
         }
@@ -218,6 +225,7 @@ void WebSocketClient::sendBinary(const uint8_t* data, size_t len) {
         sendQueue_.push_back(std::move(item));
     }
     sendCv_.notify_one();
+    wake();
 }
 
 void WebSocketClient::sendMessage(const char* text, size_t len) {
@@ -240,6 +248,18 @@ void WebSocketClient::sendMessage(const char* text, size_t len) {
         sendQueue_.push_back(std::move(item));
     }
     sendCv_.notify_one();
+    wake();
+}
+
+void WebSocketClient::wake() {
+    if (wakePipe_[1] < 0) return;
+    const uint8_t byte = 1;
+    (void)write(wakePipe_[1], &byte, sizeof(byte));
+}
+
+void WebSocketClient::drainWake() {
+    uint8_t bytes[64];
+    while (wakePipe_[0] >= 0 && read(wakePipe_[0], bytes, sizeof(bytes)) > 0) {}
 }
 
 // ---- random key generation ----
@@ -285,6 +305,9 @@ void WebSocketClient::threadFunc() {
     // set send buffer size for audio
     int sndbuf = 256 * 1024;
     setsockopt(sockfd_, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+    struct timeval ioTimeout = {10, 0};
+    setsockopt(sockfd_, SOL_SOCKET, SO_RCVTIMEO, &ioTimeout, sizeof(ioTimeout));
+    setsockopt(sockfd_, SOL_SOCKET, SO_SNDTIMEO, &ioTimeout, sizeof(ioTimeout));
 
     int ret = ::connect(sockfd_, res->ai_addr, res->ai_addrlen);
     freeaddrinfo(res);
@@ -322,7 +345,6 @@ void WebSocketClient::threadFunc() {
         }
     }
 
-    setNonBlocking(sockfd_);
     int flag = 1;
     setsockopt(sockfd_, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(flag));
 
@@ -341,7 +363,7 @@ void WebSocketClient::threadFunc() {
         SSL_CTX_set_options((SSL_CTX*)sslCtx_, SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3);
 
         // certificate verification
-        if (tlsOpts_.caFile == "NONE" || tlsOpts_.disableHostnameValidation) {
+        if (tlsOpts_.caFile == "NONE") {
             SSL_CTX_set_verify((SSL_CTX*)sslCtx_, SSL_VERIFY_NONE, nullptr);
         } else if (tlsOpts_.caFile == "SYSTEM" || tlsOpts_.caFile.empty()) {
             SSL_CTX_set_default_verify_paths((SSL_CTX*)sslCtx_);
@@ -396,6 +418,11 @@ void WebSocketClient::threadFunc() {
         return;
     }
 
+    if (!setNonBlocking(sockfd_)) {
+        fail("Failed to make WebSocket socket nonblocking", 6);
+        return;
+    }
+
     state_ = OPEN;
     lastActivity_ = std::chrono::steady_clock::now();
 
@@ -410,13 +437,15 @@ void WebSocketClient::threadFunc() {
             std::lock_guard<std::mutex> lk(sendMutex_);
             hasQueue = !sendQueue_.empty();
         }
-        struct pollfd pfd;
-        pfd.fd = sockfd_;
-        pfd.events = POLLIN;
-        if (hasQueue) pfd.events |= POLLOUT;
+        struct pollfd pfd[2] = {};
+        pfd[0].fd = sockfd_;
+        pfd[0].events = POLLIN;
+        if (hasQueue) pfd[0].events |= POLLOUT;
+        pfd[1].fd = wakePipe_[0];
+        pfd[1].events = POLLIN;
         int timeout = pingInterval_ > 0 ? 1000 : 5000; // 1s if pinging, 5s otherwise
 
-        int n = poll(&pfd, 1, timeout);
+        int n = poll(pfd, wakePipe_[0] >= 0 ? 2 : 1, timeout);
         auto now = std::chrono::steady_clock::now();
 
         if (n < 0) {
@@ -425,7 +454,12 @@ void WebSocketClient::threadFunc() {
         }
 
         // --- read ---
-        if (pfd.revents & POLLIN) {
+        if (pfd[1].revents & POLLIN) {
+            drainWake();
+            drainSendQueue();
+        }
+
+        if (pfd[0].revents & POLLIN) {
             uint8_t buf[8192];
             int nread;
 #ifdef USE_TLS
@@ -436,6 +470,10 @@ void WebSocketClient::threadFunc() {
                 nread = (int)recv(sockfd_, buf, sizeof(buf), 0);
 
             if (nread > 0) {
+                if (rxbuf_.size() + (size_t)nread > MAX_FRAME_BYTES) {
+                    fail("WebSocket receive buffer limit exceeded", 1009);
+                    break;
+                }
                 rxbuf_.insert(rxbuf_.end(), buf, buf + nread);
                 lastActivity_ = now;
                 processFrame();
@@ -457,7 +495,7 @@ void WebSocketClient::threadFunc() {
         }
 
         // --- write (drain send queue) ---
-        if (pfd.revents & POLLOUT) {
+        if (pfd[0].revents & POLLOUT) {
             drainSendQueue();
         }
 
@@ -628,7 +666,7 @@ bool WebSocketClient::doHandshake() {
 // ---- WebSocket framing ----
 
 bool WebSocketClient::sendFrame(int opcode, const uint8_t* data, size_t len) {
-    if (sockfd_ < 0) return false;
+    if (sockfd_ < 0 || len > MAX_FRAME_BYTES) return false;
 
     static thread_local std::mt19937 rng(std::random_device{}());
     uint8_t mask[4];
@@ -673,11 +711,23 @@ bool WebSocketClient::sendFrame(int opcode, const uint8_t* data, size_t len) {
             n = (int)::send(sockfd_, frame.data() + offset, frame.size() - offset, MSG_NOSIGNAL);
         if (n > 0) {
             offset += n;
-        } else if (n < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-            break;
         } else {
-            break;
+            short events = POLLOUT;
+            bool retry = false;
+#ifdef USE_TLS
+            if (ssl_) {
+                int sslErr = SSL_get_error((SSL*)ssl_, n);
+                if (sslErr == SSL_ERROR_WANT_READ) { events = POLLIN; retry = true; }
+                else if (sslErr == SSL_ERROR_WANT_WRITE) { retry = true; }
+                else return false;
+            } else
+#endif
+            if (!retry && errno != EAGAIN && errno != EWOULDBLOCK) return false;
+            struct pollfd pfd = {sockfd_, events, 0};
+            int ready = poll(&pfd, 1, 1000);
+            if (!running_) return false;
+            if (ready < 0 && errno != EINTR) return false;
+            if (ready <= 0) continue;
         }
     }
     return (offset == frame.size());
@@ -705,6 +755,11 @@ void WebSocketClient::processFrame() {
             for (int i = 0; i < 4; i++) maskKey[i] = data[headerSize - 4 + i];
         }
 
+        if (N > MAX_FRAME_BYTES || headerSize > MAX_FRAME_BYTES - (size_t)N) {
+            fail("WebSocket frame limit exceeded", 1009);
+            running_ = false;
+            return;
+        }
         if (rxbuf_.size() < headerSize + (size_t)N) return;
 
         // unmask
@@ -738,17 +793,21 @@ void WebSocketClient::processFrame() {
 }
 
 void WebSocketClient::drainSendQueue() {
-    std::lock_guard<std::mutex> lk(sendMutex_);
-    size_t retries = 0;
-    while (!sendQueue_.empty() && retries < sendQueue_.size()) {
-        SendItem item = std::move(sendQueue_.front());
-        sendQueue_.pop_front();
+    for (;;) {
+        SendItem item;
+        {
+            std::lock_guard<std::mutex> lk(sendMutex_);
+            if (sendQueue_.empty()) return;
+            item = std::move(sendQueue_.front());
+            sendQueue_.pop_front();
+        }
         if (item.data.empty()) continue;
         if (!sendFrame(item.isBinary ? 0x2 : 0x1, item.data.data(), item.data.size())) {
-            sendQueue_.push_back(std::move(item));
-            retries++;
-        } else {
-            retries = 0;
+            if (running_) {
+                std::lock_guard<std::mutex> lk(sendMutex_);
+                sendQueue_.push_front(std::move(item));
+            }
+            return;
         }
     }
 }

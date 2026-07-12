@@ -59,12 +59,20 @@ TEST(invalid_wss_bad_port) {
     CHECK(validate_ws_uri("wss://host:abc/path", wsUri) == 0);
 }
 
-TEST(valid_long_uri) {
+TEST(invalid_overlong_uri) {
     std::string longUri = "ws://example.com/";
-    longUri.append(4000, 'x');
+    longUri.append(4096, 'x');
     int result = validate_ws_uri(longUri.c_str(), wsUri);
-    CHECK(result == 1);
-    CHECK(strncmp(wsUri, "ws://example.com/", 16) == 0);
+    CHECK(result == 0);
+}
+
+TEST(invalid_port_range) {
+    CHECK(validate_ws_uri("ws://example.com:0/stream", wsUri) == 0);
+    CHECK(validate_ws_uri("ws://example.com:65536/stream", wsUri) == 0);
+}
+
+TEST(invalid_header_injection) {
+    CHECK(validate_ws_uri("ws://example.com/path\r\nInjected: value", wsUri) == 0);
 }
 
 TEST_SUITE_END() {
@@ -81,7 +89,9 @@ TEST_SUITE_END() {
     RUN_TEST(valid_ipv4);
     RUN_TEST(valid_underscore_host);
     RUN_TEST(invalid_wss_bad_port);
-    RUN_TEST(valid_long_uri);
+    RUN_TEST(invalid_overlong_uri);
+    RUN_TEST(invalid_port_range);
+    RUN_TEST(invalid_header_injection);
 }
 
 TEST_MAIN()

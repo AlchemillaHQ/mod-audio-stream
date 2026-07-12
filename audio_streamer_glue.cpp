@@ -5,6 +5,7 @@
 #include <switch_json.h>
 #include <switch_buffer.h>
 #include <atomic>
+#include <cctype>
 #include <vector>
 #include <memory>
 #include <mutex>
@@ -87,16 +88,21 @@ private:
 
         if (extra_headers) {
             cJSON *headers_json = cJSON_Parse(extra_headers);
-            if (headers_json) {
+            if (cJSON_IsObject(headers_json)) {
                 cJSON *iterator = headers_json->child;
                 while (iterator) {
-                    if (iterator->type == cJSON_String && iterator->valuestring != nullptr) {
+                    bool validName = iterator->string && *iterator->string;
+                    for (const char *p = iterator->string; validName && *p; ++p) {
+                        validName = std::isalnum((unsigned char)*p) || *p == '-';
+                    }
+                    if (validName && cJSON_IsString(iterator) && iterator->valuestring != nullptr &&
+                        !strchr(iterator->valuestring, '\r') && !strchr(iterator->valuestring, '\n')) {
                         hdrs[iterator->string] = iterator->valuestring;
                     }
                     iterator = iterator->next;
                 }
-                cJSON_Delete(headers_json);
             }
+            if (headers_json) cJSON_Delete(headers_json);
         }
 
         client.setUrl(wsUri);
@@ -265,13 +271,18 @@ private:
             case CONNECTION_DROPPED:
                 switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(psession), SWITCH_LOG_INFO, "connection closed\n");
                 m_notify(psession, EVENT_DISCONNECT, msg.c_str());
+                if (switch_channel_var_true(switch_core_session_get_channel(psession), "STREAM_HANGUP_ON_DISCONNECT")) {
+                    switch_channel_hangup(switch_core_session_get_channel(psession), SWITCH_CAUSE_NORMAL_TEMPORARY_FAILURE);
+                }
                 switch_core_session_rwunlock(psession);
                 return;
 
             case CONNECT_ERROR:
                 switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(psession), SWITCH_LOG_INFO, "connection error\n");
                 m_notify(psession, EVENT_ERROR, msg.c_str());
-                media_bug_close(psession);
+                if (switch_channel_var_true(switch_core_session_get_channel(psession), "STREAM_HANGUP_ON_DISCONNECT")) {
+                    switch_channel_hangup(switch_core_session_get_channel(psession), SWITCH_CAUSE_NORMAL_TEMPORARY_FAILURE);
+                }
                 switch_core_session_rwunlock(psession);
                 return;
 
@@ -325,11 +336,13 @@ private:
                                     }
                                 }
 
-                                switch_buffer_write(tp->playback_buffer, src, src_len);
-                                tp->playback_in_response = 1;
-                                tp->playback_chunks_remaining += (int)(
-                                    src_len / (tp->native_sampling * 2 * PLAYBACK_FRAME_MS / 1000)
-                                );
+                                if (src_len <= switch_buffer_freespace(tp->playback_buffer) &&
+                                    switch_buffer_write(tp->playback_buffer, src, src_len) == src_len) {
+                                    tp->playback_in_response = 1;
+                                    tp->playback_chunks_remaining += (int)(
+                                        src_len / (tp->native_sampling * 2 * PLAYBACK_FRAME_MS / 1000)
+                                    );
+                                }
                                 switch_mutex_unlock(tp->mutex);
                             }
                         }
@@ -352,7 +365,7 @@ private:
     }
 
     void onBinaryData(const void* data, size_t len) {
-        if (!m_rawAudioActive || !data || len == 0) return;
+        if (!m_rawAudioActive || !data || len == 0 || len > 1024 * 1024 || len % 2) return;
 
         switch_core_session_t* psession = switch_core_session_locate(m_sessionId.c_str());
         if (!psession) return;
@@ -397,11 +410,13 @@ private:
                     }
                 }
 
-                switch_buffer_write(tp->playback_buffer, src, src_len);
-                tp->playback_in_response = 1;
-                tp->playback_chunks_remaining += (int)(
-                    src_len / (tp->native_sampling * 2 * PLAYBACK_FRAME_MS / 1000)
-                );
+                if (src_len <= switch_buffer_freespace(tp->playback_buffer) &&
+                    switch_buffer_write(tp->playback_buffer, src, src_len) == src_len) {
+                    tp->playback_in_response = 1;
+                    tp->playback_chunks_remaining += (int)(
+                        src_len / (tp->native_sampling * 2 * PLAYBACK_FRAME_MS / 1000)
+                    );
+                }
                 switch_mutex_unlock(tp->mutex);
             }
         }
@@ -423,10 +438,11 @@ private:
 
         if (std::strcmp(jsonType, "rawAudio") == 0) {
             cJSON* jd = cJSON_GetObjectItem(root.get(), "data");
-            if (jd) {
-                out.sampleRate = cJSON_GetObjectItem(jd, "sampleRate") 
-                    ? cJSON_GetObjectItem(jd, "sampleRate")->valueint : 8000;
-            }
+            if (!cJSON_IsObject(jd)) return out;
+            cJSON* rate = cJSON_GetObjectItem(jd, "sampleRate");
+            if (!cJSON_IsNumber(rate) || rate->valuedouble != rate->valueint ||
+                rate->valueint < 8000 || rate->valueint > 48000 || rate->valueint % 8000) return out;
+            out.sampleRate = rate->valueint;
             out.audioDataType = "raw";
             out.ok = SWITCH_TRUE;
             return out;
@@ -466,18 +482,20 @@ private:
         bool isRaw   = (std::strcmp(jsAudioDataType, "raw") == 0);
         bool isPcmu  = (std::strcmp(jsAudioDataType, "pcmu") == 0);
         bool isPcma  = (std::strcmp(jsAudioDataType, "pcma") == 0);
-        bool isWav   = (std::strcmp(jsAudioDataType, "wav") == 0);
-        bool isMp3   = (std::strcmp(jsAudioDataType, "mp3") == 0);
-        bool isOgg   = (std::strcmp(jsAudioDataType, "ogg") == 0);
         bool isOpus  = (std::strcmp(jsAudioDataType, "opus") == 0);
 
-        if (!isRaw && !isPcmu && !isPcma && !isWav && !isMp3 && !isOgg && !isOpus) {
+        if (!isRaw && !isPcmu && !isPcma && !isOpus) {
             push_err(out, m_sessionId, "processMessage - unsupported audio type: " + std::string(jsAudioDataType));
             return out;
         }
 
         if (isRaw && (sampleRate % 8000 != 0 || sampleRate < 8000 || sampleRate > 64000)) {
             push_err(out, m_sessionId, "processMessage - unsupported sample rate: " + std::to_string(sampleRate));
+            return out;
+        }
+
+        if (strlen(jsonAudio->valuestring) > 1400000) {
+            push_err(out, m_sessionId, "processMessage - audio payload exceeds 1 MiB limit");
             return out;
         }
 
@@ -491,13 +509,39 @@ private:
         }
 
         // decode to PCM for playback
-        if (isRaw || isPcmu || isPcma) {
+        if (isRaw) {
+            if (decoded.empty() || decoded.size() % 2) {
+                push_err(out, m_sessionId, "processMessage - raw L16 payload must be nonempty and even-sized");
+                return out;
+            }
             out.decodedAudio.assign(
                 reinterpret_cast<const uint8_t*>(decoded.data()),
                 reinterpret_cast<const uint8_t*>(decoded.data()) + decoded.size()
             );
-            out.sampleRate = isRaw ? sampleRate : 8000;
+            out.sampleRate = sampleRate;
             out.audioDataType = jsAudioDataType;
+        } else if (isPcmu || isPcma) {
+            std::vector<int16_t> pcm;
+            pcm.reserve(decoded.size());
+            for (unsigned char sample : decoded) {
+                int value;
+                if (isPcmu) {
+                    sample = ~sample;
+                    value = ((sample & 0x0f) << 3) + 0x84;
+                    value <<= (sample & 0x70) >> 4;
+                    value = (sample & 0x80) ? (0x84 - value) : (value - 0x84);
+                } else {
+                    sample ^= 0x55;
+                    value = (sample & 0x0f) << 4;
+                    int segment = (sample & 0x70) >> 4;
+                    if (segment) value = (value + 0x108) << (segment - 1);
+                    value = (sample & 0x80) ? value : -value;
+                }
+                pcm.push_back((int16_t)value);
+            }
+            out.decodedAudio.assign((const uint8_t*)pcm.data(), (const uint8_t*)pcm.data() + pcm.size() * sizeof(int16_t));
+            out.sampleRate = 8000;
+            out.audioDataType = "raw";
         } else if (isOpus) {
             int opus_err;
             OpusDecoder *dec = opus_decoder_create(48000, 1, &opus_err);
@@ -566,7 +610,9 @@ namespace {
         tech_pvt->channels = channels;
         tech_pvt->audio_paused = 0;
 
-        if (metadata) strncpy(tech_pvt->initialMetadata, metadata, MAX_METADATA_LEN);
+        if (metadata) {
+            switch_copy_string(tech_pvt->initialMetadata, metadata, sizeof(tech_pvt->initialMetadata));
+        }
 
         //size_t buflen = (FRAME_SIZE_8000 * desiredSampling / 8000 * channels * 1000 / RTP_PERIOD * BUFFERED_SEC);
         const size_t buflen = (FRAME_SIZE_8000 * desiredSampling / 8000 * channels * rtp_packets);
@@ -979,10 +1025,6 @@ extern "C" {
             }
 
             switch_mutex_unlock(tech_pvt->mutex);
-
-            if (!channelIsClosing) {
-                switch_core_media_bug_remove(session, &bug);
-            }
 
             if (sp_wrap) {
                 delete sp_wrap;

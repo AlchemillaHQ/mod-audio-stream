@@ -2,6 +2,10 @@
 #define AUDIO_STREAMER_GLUE_H
 #include "mod_audio_stream.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 int validate_ws_uri(const char* url, char *wsUri);
 switch_status_t is_valid_utf8(const char *str);
 switch_status_t stream_session_send_text(switch_core_session_t *session, char* text);
@@ -14,5 +18,9 @@ switch_status_t stream_session_destroy(switch_core_session_t *session, private_t
 
 switch_status_t stream_session_cleanup(switch_core_session_t *session, char* text, int channelIsClosing);
 switch_status_t stream_session_break(switch_core_session_t *session);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif //AUDIO_STREAMER_GLUE_H

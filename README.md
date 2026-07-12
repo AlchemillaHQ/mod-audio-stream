@@ -38,7 +38,7 @@ uuid_audio_stream <uuid> stop
 
 - Forward streaming: L16 PCM audio from FreeSWITCH channel → WebSocket (resampling, buffer sizing)
 - **Bidirectional playback**: Receive audio responses (base64 JSON or raw binary) from WebSocket → inject back into the call
-- Audio formats: raw L16, PCMU, PCMA, Opus, WAV, MP3, OGG
+- Audio formats: raw L16, PCMU, PCMA, Opus
 - Playback tracking with `chunk_played` / `queue_completed` events
 - `break` API to stop current playback immediately
 - Full-duplex: forward streaming and playback run independently
@@ -128,7 +128,7 @@ Enable with `STREAM_PLAYBACK=true`.
 }
 ```
 
-Supported types: `raw` (L16, any 8kHz-multiple sample rate), `pcmu` (PCMU/μ-law, 8kHz), `pcma` (PCMA/A-law, 8kHz), `opus` (raw Opus frames, 48kHz, 20ms), `wav`, `mp3`, `ogg`.
+Supported types: `raw` (L16, any 8kHz-multiple sample rate), `pcmu` (PCMU/μ-law, 8kHz), `pcma` (PCMA/A-law, 8kHz), and `opus` (raw Opus frames, 48kHz, 20ms). WAV, MP3, and OGG are rejected because the module does not include decoders for them.
 
 ### Raw Binary Stream
 
