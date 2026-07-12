@@ -84,8 +84,9 @@ static switch_status_t start_capture(switch_core_session_t *session,
 
     // Playback replaces the current outbound frame. WRITE callbacks run before
     // FreeSWITCH exposes the replace frame, so WRITE_STREAM must not be used.
+    // Attach before record_session so it records the replaced outbound frame.
     if (switch_channel_var_true(channel, "STREAM_PLAYBACK")) {
-        flags |= SMBF_WRITE_REPLACE;
+        flags |= SMBF_WRITE_REPLACE | SMBF_FIRST;
     }
 
     switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "calling stream_session_init.\n");
